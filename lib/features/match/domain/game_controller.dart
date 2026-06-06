@@ -42,6 +42,9 @@ class GameController extends ChangeNotifier {
   AudioState _topAudio = AudioState.idle;
   double _soundLevel = 0.0;
 
+  /// Tracks the in-flight TTS future so [submitMove] can wait for it.
+  Future<void>? _speakFuture;
+
   GameState get state => _state;
   Position? get selected => _selected;
   AudioState get bottomAudio => _bottomAudio;
@@ -64,6 +67,16 @@ class GameController extends ChangeNotifier {
         GameStatus.blackWins => PieceColor.black,
         _ => null,
       };
+
+  /// True when it is a human player's turn (not the CPU's).
+  bool get _isHumanTurn {
+    if (isOver) return false;
+    final color = _state.status.currentPlayer;
+    if (color == null) return false;
+    // In CPU mode the CPU always plays black.
+    if (mode == GameMode.cpu) return color == PieceColor.red;
+    return true;
+  }
 
   // ------------------------------------------------------------------ //
   // Tap input
@@ -105,15 +118,16 @@ class GameController extends ChangeNotifier {
   // Voice input
   // ------------------------------------------------------------------ //
 
+  /// Start listening for a spoken move.
+  ///
+  /// Safe to call when already listening — will no-op in that case.
   Future<void> startListening() async {
-    if (isOver) return;
     final speech = _speech;
-    if (speech == null) return;
-    if (_announcer?.isSpeaking == true) return;
+    if (speech == null || isOver || speech.isListening) return;
 
     _setAudioState(AudioState.listening);
     await speech.startListening(
-      onResult: onSpeechResult,
+      onResult: _onSpeechResult,
       onError: _onSpeechError,
       onSoundLevel: (level) {
         _soundLevel = level;
@@ -122,18 +136,21 @@ class GameController extends ChangeNotifier {
     );
   }
 
+  /// Stop listening (user-initiated; suppresses the next auto-restart).
   Future<void> stopListening() async {
     await _speech?.stopListening();
     _soundLevel = 0.0;
     _setAudioState(AudioState.idle);
   }
 
-  void onSpeechResult(String text) {
+  // Handles a finalised STT result. Restarts on every failure.
+  Future<void> _onSpeechResult(String text) async {
     _soundLevel = 0.0;
     _setAudioState(AudioState.idle);
+
     final parsed = _parser.parse(text);
     if (parsed == null) {
-      _announce("Sorry, I didn't catch that. Try again.");
+      await _announce("Didn't catch that — try again.");
       return;
     }
 
@@ -142,25 +159,36 @@ class GameController extends ChangeNotifier {
     final match = legal.where((m) => m.from == from && m.to == to);
 
     if (match.isEmpty) {
-      _announce("That move isn't legal. Try a different square.");
+      await _announce("That move isn't legal — try again.");
       return;
     }
+
     _applyMove(match.first);
   }
 
+  // Shows the error icon briefly, then auto-restarts listening.
   void _onSpeechError() {
+    _soundLevel = 0.0;
     _setAudioState(AudioState.error);
-    Future.delayed(const Duration(seconds: 2), () {
-      _setAudioState(AudioState.idle);
+    Future.delayed(const Duration(seconds: 1), () {
+      if (!isOver && _isHumanTurn) startListening();
     });
   }
 
   // ------------------------------------------------------------------ //
-  // Direct move submission (CPU)
+  // Direct move submission (CPU via MatchScreen)
   // ------------------------------------------------------------------ //
 
-  bool submitMove(Move move) {
+  /// Apply a move submitted externally (e.g. by the CPU).
+  ///
+  /// Awaits any in-flight TTS announcement before applying so that the
+  /// CPU's move is never announced on top of the previous speech.
+  Future<bool> submitMove(Move move) async {
     if (isOver) return false;
+
+    // Block until the current announcement finishes.
+    if (_speakFuture != null) await _speakFuture;
+
     final legal = legalMoves(_state);
     final match = legal.where((m) => m.from == move.from && m.to == move.to);
     if (match.isEmpty) return false;
@@ -178,8 +206,7 @@ class GameController extends ChangeNotifier {
     _selected = null;
 
     final movedPiece = _state.board.at(move.to);
-    final wasPromoted =
-        movingPiece?.kind == PieceKind.man &&
+    final wasPromoted = movingPiece?.kind == PieceKind.man &&
         movedPiece?.kind == PieceKind.king;
 
     final fromStr = move.from.toAlgebraic().toUpperCase();
@@ -188,8 +215,8 @@ class GameController extends ChangeNotifier {
     if (move.isJump) announcement += ', captures ${move.captured.length}';
     if (wasPromoted) announcement += '. King me!';
 
-    _announce(announcement);
     notifyListeners();
+    _announce(announcement);
   }
 
   void _setAudioState(AudioState s) {
@@ -202,16 +229,31 @@ class GameController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void _announce(String text) {
+  /// Speaks [text] via TTS, waits for it to finish, then auto-starts the mic
+  /// if it is now the human player's turn.
+  Future<void> _announce(String text) async {
     _setAudioState(AudioState.speaking);
-    _announcer?.speak(text).then((_) => _setAudioState(AudioState.idle));
+
+    final future = _announcer?.speak(text) ?? Future.value();
+    _speakFuture = future;
+    await future;
+    _speakFuture = null;
+
+    if (!isOver) _setAudioState(AudioState.idle);
+
+    // Auto-open the mic when it is the human's turn.
+    if (_isHumanTurn && _speech != null) {
+      await startListening();
+    }
   }
 
   void restart() {
+    _speech?.stopListening();
     _state = GameState.initial();
     _selected = null;
     _bottomAudio = AudioState.idle;
     _topAudio = AudioState.idle;
+    _soundLevel = 0.0;
     notifyListeners();
     _announce('$redName vs $blackName. Red moves first.');
   }

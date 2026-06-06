@@ -82,7 +82,7 @@ class _MatchScreenState extends State<MatchScreen> {
       _cpuWorker,
       _CpuParams(state: state, difficulty: difficulty),
     );
-    if (mounted) _controller.submitMove(move);
+    if (mounted) await _controller.submitMove(move);
   }
 
   void _showResultDialog() {
@@ -173,10 +173,11 @@ class _MatchScreenState extends State<MatchScreen> {
                     audioState: _controller.bottomAudio,
                   ),
                 ),
-                if (isHumanTurn) ...[
-                  const SizedBox(width: 8),
-                  _MicButton(controller: _controller),
-                ],
+                const SizedBox(width: 8),
+                _MicButton(
+                  controller: _controller,
+                  enabled: isHumanTurn,
+                ),
               ],
             ),
           ],
@@ -225,8 +226,9 @@ class _MatchScreenState extends State<MatchScreen> {
 }
 
 class _MicButton extends StatelessWidget {
-  const _MicButton({required this.controller});
+  const _MicButton({required this.controller, this.enabled = true});
   final GameController controller;
+  final bool enabled;
 
   @override
   Widget build(BuildContext context) {
@@ -238,8 +240,14 @@ class _MicButton extends StatelessWidget {
 
     return FloatingActionButton.small(
       heroTag: 'mic',
-      onPressed: isListening ? controller.stopListening : controller.startListening,
-      tooltip: isListening ? 'Stop listening' : 'Speak your move',
+      onPressed: enabled
+          ? (isListening ? controller.stopListening : controller.startListening)
+          : null,
+      tooltip: !enabled
+          ? 'Mic off'
+          : isListening
+              ? 'Stop mic'
+              : 'Tap to speak',
       child: isListening
           ? SoundWaveWidget(
               level: controller.soundLevel,
@@ -247,7 +255,7 @@ class _MicButton extends StatelessWidget {
               height: 20,
               color: color,
             )
-          : const Icon(Icons.mic_none),
+          : Icon(enabled ? Icons.mic_none : Icons.mic_off),
     );
   }
 }
