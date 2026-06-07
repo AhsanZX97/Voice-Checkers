@@ -1,8 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:voice_checkers/features/cpu/domain/cpu_player.dart';
 import 'package:voice_checkers/features/match/domain/game_controller.dart';
 import 'package:voice_checkers/features/match/domain/match_args.dart';
+import 'package:voice_checkers/features/online/data/supabase_auth_service.dart';
+import 'package:voice_checkers/features/online/data/supabase_matchmaking_service.dart';
+import 'package:voice_checkers/features/online/domain/online_match.dart';
+import 'package:voice_checkers/features/online/presentation/matchmaking_sheet.dart';
 import 'package:voice_checkers/features/play/data/profile_repository.dart';
 
 /// The launch screen: shows the player's name and mode selection buttons.
@@ -60,15 +65,40 @@ class _PlayScreenState extends State<PlayScreen> {
     );
   }
 
-  void _startHotseatGame() {
-    context.go(
-      '/match',
-      extra: MatchArgs(
-        redName: _nameController.text.trim(),
-        blackName: 'Player 2',
-        mode: GameMode.hotseat,
+  Future<void> _startOnlineGame() async {
+    final playerName = _nameController.text.trim();
+    final client = Supabase.instance.client;
+    final auth = SupabaseAuthService(client: client);
+    final matchmaking = SupabaseMatchmakingService(
+      client: client,
+      auth: auth,
+    );
+
+    if (!mounted) return;
+    final match = await showModalBottomSheet<OnlineMatch>(
+      context: context,
+      isDismissible: false,
+      enableDrag: false,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (_) => MatchmakingSheet(
+        playerName: playerName,
+        matchmakingService: matchmaking,
       ),
     );
+
+    if (match != null && mounted) {
+      context.go(
+        '/match',
+        extra: MatchArgs(
+          redName: match.redPlayerName,
+          blackName: match.blackPlayerName,
+          mode: GameMode.online,
+          onlineMatch: match,
+        ),
+      );
+    }
   }
 
   @override
@@ -120,7 +150,7 @@ class _PlayScreenState extends State<PlayScreen> {
                 const SizedBox(height: 48),
                 _ModeSection(
                   onCpuTap: () => _showDifficultyPicker(context),
-                  onHumanTap: _startHotseatGame,
+                  onHumanTap: _startOnlineGame,
                 ),
               ],
             ),
@@ -246,7 +276,7 @@ class _ModeSection extends StatelessWidget {
         _ModeButton(
           icon: Icons.people_alt_outlined,
           label: '1v1 Human',
-          subtitle: 'Pass & play locally',
+          subtitle: 'Play online via matchmaking',
           onTap: onHumanTap,
           primary: false,
         ),

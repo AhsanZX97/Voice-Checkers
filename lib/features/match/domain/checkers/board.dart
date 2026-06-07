@@ -51,6 +51,12 @@ class Board {
 
   factory Board.empty() => Board._(List.filled(64, null));
 
+  /// Creates a board from a 64-slot list (index 0 = row 0, col 0).
+  factory Board.fromSquares(List<Piece?> squares) {
+    assert(squares.length == 64);
+    return Board._(squares);
+  }
+
   @override
   bool operator ==(Object other) =>
       other is Board &&

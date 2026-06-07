@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:voice_checkers/features/cpu/domain/cpu_player.dart';
 import 'package:voice_checkers/features/match/domain/checkers/game_state.dart';
 import 'package:voice_checkers/features/match/domain/checkers/move.dart';
@@ -8,6 +9,8 @@ import 'package:voice_checkers/features/match/domain/checkers/piece.dart';
 import 'package:voice_checkers/features/match/domain/game_controller.dart';
 import 'package:voice_checkers/features/match/presentation/widgets/board_widget.dart';
 import 'package:voice_checkers/features/match/presentation/widgets/name_plate.dart';
+import 'package:voice_checkers/features/online/data/supabase_game_sync_service.dart';
+import 'package:voice_checkers/features/online/domain/online_match.dart';
 import 'package:voice_checkers/features/voice/data/flutter_tts_announcer.dart';
 import 'package:voice_checkers/features/voice/data/stt_speech_service.dart';
 import 'package:voice_checkers/features/voice/presentation/audio_icon.dart';
@@ -21,12 +24,16 @@ class MatchScreen extends StatefulWidget {
     required this.blackName,
     required this.mode,
     this.difficulty = Difficulty.medium,
+    this.onlineMatch,
   });
 
   final String redName;
   final String blackName;
   final GameMode mode;
   final Difficulty difficulty;
+
+  /// Non-null when [mode] is [GameMode.online].
+  final OnlineMatch? onlineMatch;
 
   @override
   State<MatchScreen> createState() => _MatchScreenState();
@@ -39,8 +46,13 @@ class _MatchScreenState extends State<MatchScreen> {
   @override
   void initState() {
     super.initState();
-    _cpu =
-        widget.mode == GameMode.cpu ? CpuPlayer(difficulty: widget.difficulty) : null;
+    _cpu = widget.mode == GameMode.cpu
+        ? CpuPlayer(difficulty: widget.difficulty)
+        : null;
+
+    final syncService = widget.mode == GameMode.online
+        ? SupabaseGameSyncService(client: Supabase.instance.client)
+        : null;
 
     _controller = GameController(
       redName: widget.redName,
@@ -48,6 +60,9 @@ class _MatchScreenState extends State<MatchScreen> {
       mode: widget.mode,
       announcer: FlutterTtsAnnouncer(),
       speech: SttSpeechService(),
+      localColor: widget.onlineMatch?.localColor,
+      syncService: syncService,
+      matchId: widget.onlineMatch?.id,
     );
     _controller.addListener(_onGameChange);
   }
@@ -98,13 +113,15 @@ class _MatchScreenState extends State<MatchScreen> {
       builder: (_) => AlertDialog(
         title: Text(title),
         actions: [
-          TextButton(
-            onPressed: () {
-              Navigator.of(context).pop();
-              _controller.restart();
-            },
-            child: const Text('Rematch'),
-          ),
+          // Online matches don't rematch — navigate back to lobby.
+          if (widget.mode != GameMode.online)
+            TextButton(
+              onPressed: () {
+                Navigator.of(context).pop();
+                _controller.restart();
+              },
+              child: const Text('Rematch'),
+            ),
           TextButton(
             onPressed: () {
               Navigator.of(context).pop();
@@ -141,9 +158,20 @@ class _MatchScreenState extends State<MatchScreen> {
     final status = _controller.state.status;
     final isRedTurn = status == GameStatus.redToMove;
     final isBlackTurn = status == GameStatus.blackToMove;
-    // Human's turn: in CPU mode only when red moves; in hotseat always.
-    final isHumanTurn = !_controller.isOver &&
-        (isRedTurn || (isBlackTurn && widget.mode == GameMode.hotseat));
+
+    // Human's turn: CPU→only when red moves; hotseat→always; online→local color.
+    final bool isHumanTurn;
+    switch (widget.mode) {
+      case GameMode.cpu:
+        isHumanTurn = !_controller.isOver && isRedTurn;
+      case GameMode.online:
+        final local = widget.onlineMatch?.localColor;
+        isHumanTurn = !_controller.isOver &&
+            ((local == PieceColor.red && isRedTurn) ||
+                (local == PieceColor.black && isBlackTurn));
+      case GameMode.hotseat:
+        isHumanTurn = !_controller.isOver;
+    }
 
     return SafeArea(
       child: Padding(
@@ -218,7 +246,12 @@ class _MatchScreenState extends State<MatchScreen> {
         ],
       ),
     );
-    if (confirmed == true && mounted) {
+    if (confirmed != true || !mounted) return;
+
+    // Push resign to Supabase before navigating away.
+    await _controller.resign();
+
+    if (mounted) {
       // ignore: use_build_context_synchronously
       context.go('/');
     }

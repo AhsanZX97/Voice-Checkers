@@ -19,6 +19,7 @@ final appRouter = GoRouter(
           blackName: args.blackName,
           mode: args.mode,
           difficulty: args.difficulty,
+          onlineMatch: args.onlineMatch,
         );
       },
     ),

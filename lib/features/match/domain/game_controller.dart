@@ -1,20 +1,24 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:voice_checkers/features/match/domain/checkers/game_state.dart';
 import 'package:voice_checkers/features/match/domain/checkers/move.dart';
 import 'package:voice_checkers/features/match/domain/checkers/piece.dart';
 import 'package:voice_checkers/features/match/domain/checkers/position.dart';
 import 'package:voice_checkers/features/match/domain/checkers/rules.dart';
+import 'package:voice_checkers/features/online/domain/game_sync_service.dart';
 import 'package:voice_checkers/features/voice/domain/announcer_service.dart';
 import 'package:voice_checkers/features/voice/domain/move_speech_parser.dart';
 import 'package:voice_checkers/features/voice/domain/speech_service.dart';
 import 'package:voice_checkers/features/voice/presentation/audio_icon.dart';
 
 /// Game mode for this match.
-enum GameMode { hotseat, cpu }
+enum GameMode { hotseat, cpu, online }
 
 /// ViewModel for a single match.
 ///
-/// Owns [GameState] and wires together tapping, voice, and AI turns.
+/// Owns [GameState] and wires together tapping, voice, AI turns, and —
+/// in [GameMode.online] — Supabase Realtime sync.
 class GameController extends ChangeNotifier {
   GameController({
     required this.redName,
@@ -22,9 +26,21 @@ class GameController extends ChangeNotifier {
     required this.mode,
     AnnouncerService? announcer,
     SpeechService? speech,
+    PieceColor? localColor,
+    GameSyncService? syncService,
+    String? matchId,
   })  : _announcer = announcer,
         _speech = speech,
+        _localColor = localColor,
+        _syncService = syncService,
+        _matchId = matchId,
         _state = GameState.initial() {
+    if (mode == GameMode.online &&
+        syncService != null &&
+        matchId != null) {
+      _syncSubscription =
+          syncService.watchMatch(matchId).listen(_onRemoteUpdate);
+    }
     _announce('$redName vs $blackName. Red moves first.');
   }
 
@@ -34,7 +50,12 @@ class GameController extends ChangeNotifier {
 
   final AnnouncerService? _announcer;
   final SpeechService? _speech;
+  final PieceColor? _localColor;
+  final GameSyncService? _syncService;
+  final String? _matchId;
   final MoveSpeechParser _parser = const MoveSpeechParser();
+
+  StreamSubscription<(GameState, Move?)>? _syncSubscription;
 
   GameState _state;
   Position? _selected;
@@ -68,14 +89,19 @@ class GameController extends ChangeNotifier {
         _ => null,
       };
 
-  /// True when it is a human player's turn (not the CPU's).
+  /// True when it is a human player's turn (not the CPU's or remote side's).
   bool get _isHumanTurn {
     if (isOver) return false;
     final color = _state.status.currentPlayer;
     if (color == null) return false;
-    // In CPU mode the CPU always plays black.
-    if (mode == GameMode.cpu) return color == PieceColor.red;
-    return true;
+    switch (mode) {
+      case GameMode.cpu:
+        return color == PieceColor.red;
+      case GameMode.online:
+        return color == _localColor;
+      case GameMode.hotseat:
+        return true;
+    }
   }
 
   // ------------------------------------------------------------------ //
@@ -101,7 +127,7 @@ class GameController extends ChangeNotifier {
         legal.where((m) => m.from == _selected && m.to == pos);
 
     if (matchingMove.isNotEmpty) {
-      _applyMove(matchingMove.first);
+      _applyLocalMove(matchingMove.first);
       return;
     }
 
@@ -163,7 +189,7 @@ class GameController extends ChangeNotifier {
       return;
     }
 
-    _applyMove(match.first);
+    _applyLocalMove(match.first);
   }
 
   // Shows the error icon briefly, then auto-restarts listening.
@@ -192,15 +218,29 @@ class GameController extends ChangeNotifier {
     final legal = legalMoves(_state);
     final match = legal.where((m) => m.from == move.from && m.to == move.to);
     if (match.isEmpty) return false;
-    _applyMove(match.first);
+    _applyLocalMove(match.first);
     return true;
   }
 
   // ------------------------------------------------------------------ //
-  // Internal
+  // Online: resign
   // ------------------------------------------------------------------ //
 
-  void _applyMove(Move move) {
+  /// Resigns this match by pushing the terminal status to Supabase.
+  ///
+  /// No-op in hotseat or CPU modes.
+  Future<void> resign() async {
+    final color = _localColor;
+    final matchId = _matchId;
+    if (_syncService == null || color == null || matchId == null) return;
+    await _syncService.resign(matchId, color);
+  }
+
+  // ------------------------------------------------------------------ //
+  // Internal — local move path
+  // ------------------------------------------------------------------ //
+
+  void _applyLocalMove(Move move) {
     final movingPiece = _state.board.at(move.from);
     _state = applyMove(_state, move);
     _selected = null;
@@ -217,11 +257,60 @@ class GameController extends ChangeNotifier {
 
     notifyListeners();
     _announce(announcement);
+
+    // Push to Supabase if this was the local online player's move.
+    if (mode == GameMode.online &&
+        _syncService != null &&
+        _matchId != null) {
+      _syncService
+          .pushMove(_matchId, _state, move)
+          .ignore();
+    }
   }
 
+  // ------------------------------------------------------------------ //
+  // Internal — remote move path (online only)
+  // ------------------------------------------------------------------ //
+
+  void _onRemoteUpdate((GameState, Move?) update) {
+    final (newState, move) = update;
+
+    // Ignore echoes of our own writes: apply only when it is now our turn
+    // or the game has ended.
+    final incomingPlayer = newState.status.currentPlayer;
+    if (!newState.status.isOver && incomingPlayer != _localColor) return;
+
+    _state = newState;
+    _selected = null;
+    notifyListeners();
+
+    // The remote player's color is the one that just moved.
+    final remoteColor = _localColor == PieceColor.red
+        ? PieceColor.black
+        : PieceColor.red;
+
+    if (move != null) {
+      final fromStr = move.from.toAlgebraic().toUpperCase();
+      final toStr = move.to.toAlgebraic().toUpperCase();
+      var text = '$fromStr to $toStr';
+      if (move.isJump) text += ', captures ${move.captured.length}';
+      _announceFor(text, remoteColor);
+    } else if (newState.status.isOver) {
+      // Game ended (e.g. resign from opponent) — no move to announce.
+    }
+  }
+
+  // ------------------------------------------------------------------ //
+  // Audio helpers
+  // ------------------------------------------------------------------ //
+
   void _setAudioState(AudioState s) {
-    final isRed = _state.status.currentPlayer == PieceColor.red;
-    if (isRed) {
+    final color = _state.status.currentPlayer ?? PieceColor.red;
+    _setAudioStateFor(s, color);
+  }
+
+  void _setAudioStateFor(AudioState s, PieceColor color) {
+    if (color == PieceColor.red) {
       _bottomAudio = s;
     } else {
       _topAudio = s;
@@ -229,23 +318,34 @@ class GameController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Speaks [text] via TTS, waits for it to finish, then auto-starts the mic
-  /// if it is now the human player's turn.
+  /// Speaks [text], showing the audio icon on the current player's name plate.
   Future<void> _announce(String text) async {
-    _setAudioState(AudioState.speaking);
+    final color = _state.status.currentPlayer ?? PieceColor.red;
+    await _announceFor(text, color);
+  }
+
+  /// Speaks [text], showing the audio icon on [forColor]'s name plate.
+  ///
+  /// Used for remote move announcements where [forColor] is the remote player.
+  Future<void> _announceFor(String text, PieceColor forColor) async {
+    _setAudioStateFor(AudioState.speaking, forColor);
 
     final future = _announcer?.speak(text) ?? Future.value();
     _speakFuture = future;
     await future;
     _speakFuture = null;
 
-    if (!isOver) _setAudioState(AudioState.idle);
+    if (!isOver) _setAudioStateFor(AudioState.idle, forColor);
 
     // Auto-open the mic when it is the human's turn.
     if (_isHumanTurn && _speech != null) {
       await startListening();
     }
   }
+
+  // ------------------------------------------------------------------ //
+  // Restart / dispose
+  // ------------------------------------------------------------------ //
 
   void restart() {
     _speech?.stopListening();
@@ -256,5 +356,12 @@ class GameController extends ChangeNotifier {
     _soundLevel = 0.0;
     notifyListeners();
     _announce('$redName vs $blackName. Red moves first.');
+  }
+
+  @override
+  void dispose() {
+    _syncSubscription?.cancel();
+    _syncService?.dispose();
+    super.dispose();
   }
 }
